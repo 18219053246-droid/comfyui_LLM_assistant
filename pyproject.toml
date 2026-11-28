@@ -1,0 +1,6 @@
+[project]
+name = "comfyui-llm-nodes"
+version = "0.1.0"
+description = "ComfyUI nodes for OpenAI-compatible LLM and vision APIs"
+requires-python = ">=3.10"
+dependencies = ["requests>=2.28.0"]

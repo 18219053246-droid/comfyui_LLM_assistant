@@ -1,0 +1,43 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Local environments
+.venv/
+venv/
+env/
+
+# Secrets and local configuration
+.env
+.env.*
+!.env.example
+*.secret
+secrets/
+config.local.*
+
+# Logs and runtime output
+*.log
+logs/
+temp/
+output/
+input/
+
+# Editors and operating-system files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Archives and generated artifacts
+*.zip
+*.7z
+*.tar
+*.gz
+*.whl
+
+# ComfyUI-local files
+workflow*.json
+user/
+models/
+checkpoints/
