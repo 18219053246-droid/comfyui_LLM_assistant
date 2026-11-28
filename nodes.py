@@ -19,6 +19,8 @@ from PIL import Image
 
 
 DEFAULT_API_URL = "https://api.openai.com/v1/chat/completions"
+DEFAULT_ANTHROPIC_API_URL = "https://api.anthropic.com/v1/messages"
+DEFAULT_ANTHROPIC_VERSION = "2023-06-01"
 DEFAULT_TEXT_MODEL = "gpt-4o-mini"
 DEFAULT_VISION_MODEL = "gpt-4o-mini"
 DEFAULT_TIMEOUT = 120
@@ -66,6 +68,10 @@ def _common_input_types(
             "system_prompt": _text_input(system_prompt_default),
             "user_prompt": _text_input(user_prompt_default),
             "extra_prompt": _text_input(""),
+            "api_format": (
+                ["OpenAI Compatible", "Anthropic Messages"],
+                {"default": "OpenAI Compatible"},
+            ),
             "api_url": (
                 "STRING",
                 {
@@ -190,6 +196,124 @@ def _extract_response_text(response_data: dict[str, Any]) -> str:
     return result
 
 
+def _is_anthropic_format(api_format: str) -> bool:
+    return (api_format or "").strip().lower().startswith("anthropic")
+
+
+def _normalize_anthropic_messages_url(api_url: str) -> str:
+    """Convert a base or OpenAI-style URL to an Anthropic Messages URL."""
+
+    url = (api_url or "").strip().rstrip("/")
+    if not url:
+        raise ValueError("API URL cannot be empty.")
+
+    lower_url = url.lower()
+    if lower_url.endswith("/messages"):
+        return url
+    if lower_url.endswith("/chat/completions"):
+        return f"{url[:-len('/chat/completions')]}/messages"
+    if lower_url.endswith("/v1"):
+        return f"{url}/messages"
+    return f"{url}/v1/messages"
+
+
+def _normalize_anthropic_models_url(api_url: str) -> str:
+    """Convert a base or Messages URL to an Anthropic models URL."""
+
+    url = (api_url or "").strip().rstrip("/")
+    if not url:
+        raise ValueError("API URL cannot be empty.")
+
+    lower_url = url.lower()
+    if lower_url.endswith("/models"):
+        return url
+    if lower_url.endswith("/messages"):
+        return f"{url[:-len('/messages')]}/models"
+    if lower_url.endswith("/v1"):
+        return f"{url}/models"
+    return f"{url}/v1/models"
+
+
+def _build_anthropic_messages(
+    system_prompt: str,
+    user_content: Any,
+    extra_prompt: str,
+) -> tuple[str, list[dict[str, Any]]]:
+    system_parts = [part.strip() for part in (system_prompt, extra_prompt) if part.strip()]
+    system = "\n\n".join(system_parts)
+    return system, [{"role": "user", "content": user_content}]
+
+
+def _image_data_url_to_anthropic_source(data_url: str) -> dict[str, Any]:
+    prefix, encoded = data_url.split(",", 1)
+    media_type = prefix.split(";", 1)[0].removeprefix("data:")
+    return {
+        "type": "image",
+        "source": {
+            "type": "base64",
+            "media_type": media_type,
+            "data": encoded,
+        },
+    }
+
+
+def _build_anthropic_payload(
+    *,
+    model: str,
+    system: str,
+    messages: list[dict[str, Any]],
+    temperature: float,
+    max_tokens: int,
+    reasoning_effort: str,
+    thinking_budget: int,
+    extra_body: str,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "model": model.strip(),
+        "max_tokens": int(max_tokens),
+        "messages": messages,
+    }
+    if system:
+        payload["system"] = system
+    if float(temperature) != 0.7:
+        payload["temperature"] = float(temperature)
+
+    budget = int(thinking_budget)
+    if budget <= 0:
+        budget = {"low": 1024, "medium": 4096, "high": 8192}.get(
+            (reasoning_effort or "").lower(),
+            0,
+        )
+    if budget > 0:
+        payload["thinking"] = {"type": "enabled", "budget_tokens": budget}
+
+    if extra_body.strip():
+        try:
+            custom_payload = json.loads(extra_body)
+        except json.JSONDecodeError as error:
+            raise ValueError(f"extra_body must be valid JSON: {error.msg}") from error
+        if not isinstance(custom_payload, dict):
+            raise ValueError("extra_body must contain a JSON object.")
+        payload.update(custom_payload)
+
+    return payload
+
+
+def _extract_anthropic_response_text(response_data: dict[str, Any]) -> str:
+    content = response_data.get("content")
+    if not isinstance(content, list):
+        raise RuntimeError("The Anthropic response did not contain a content list.")
+
+    text = "".join(
+        block.get("text", "")
+        for block in content
+        if isinstance(block, dict) and block.get("type") == "text"
+    ).strip()
+    if not text:
+        raise RuntimeError("The Anthropic response did not contain usable text content.")
+    return text
+
+
 def _normalize_models_url(api_url: str) -> str:
     """Convert a base or chat-completions URL to an OpenAI-compatible models URL."""
 
@@ -265,10 +389,13 @@ def _normalize_chat_completions_url(api_url: str) -> str:
 
 def _call_chat_completion(
     *,
+    api_format: str,
     api_url: str,
     api_key: str,
     model: str,
-    messages: list[dict[str, Any]],
+    system_prompt: str,
+    extra_prompt: str,
+    user_content: Any,
     temperature: float,
     max_tokens: int,
     seed: int,
@@ -277,26 +404,47 @@ def _call_chat_completion(
     extra_body: str,
     timeout: int,
 ) -> str:
-    """Send a chat-completions request and return its text content."""
+    """Send either an OpenAI-compatible or Anthropic Messages request."""
 
-    url = _normalize_chat_completions_url(api_url)
     if not (model or "").strip():
         raise ValueError("Model cannot be empty.")
 
-    headers = {"Content-Type": "application/json"}
-    if api_key:
-        headers["Authorization"] = f"Bearer {api_key}"
-
-    payload = _build_request_payload(
-        model=model,
-        messages=messages,
-        temperature=temperature,
-        max_tokens=max_tokens,
-        seed=seed,
-        reasoning_effort=reasoning_effort,
-        thinking_budget=thinking_budget,
-        extra_body=extra_body,
-    )
+    resolved_api_key = (api_key or "").strip()
+    if _is_anthropic_format(api_format):
+        url = _normalize_anthropic_messages_url(api_url)
+        system, messages = _build_anthropic_messages(
+            system_prompt, user_content, extra_prompt
+        )
+        headers = {
+            "Content-Type": "application/json",
+            "x-api-key": resolved_api_key,
+            "anthropic-version": DEFAULT_ANTHROPIC_VERSION,
+        }
+        payload = _build_anthropic_payload(
+            model=model,
+            system=system,
+            messages=messages,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            reasoning_effort=reasoning_effort,
+            thinking_budget=thinking_budget,
+            extra_body=extra_body,
+        )
+    else:
+        url = _normalize_chat_completions_url(api_url)
+        headers = {"Content-Type": "application/json"}
+        if resolved_api_key:
+            headers["Authorization"] = f"Bearer {resolved_api_key}"
+        payload = _build_request_payload(
+            model=model,
+            messages=_build_messages(system_prompt, user_content, extra_prompt),
+            temperature=temperature,
+            max_tokens=max_tokens,
+            seed=seed,
+            reasoning_effort=reasoning_effort,
+            thinking_budget=thinking_budget,
+            extra_body=extra_body,
+        )
 
     try:
         response = requests.post(
@@ -323,6 +471,8 @@ def _call_chat_completion(
 
     if not isinstance(response_data, dict):
         raise RuntimeError("The LLM API returned an unexpected JSON value.")
+    if _is_anthropic_format(api_format):
+        return _extract_anthropic_response_text(response_data)
     return _extract_response_text(response_data)
 
 
@@ -381,6 +531,7 @@ class LLMPromptAssistant:
         system_prompt: str,
         user_prompt: str,
         extra_prompt: str,
+        api_format: str,
         api_url: str,
         model: str,
         api_key: str,
@@ -395,19 +546,29 @@ class LLMPromptAssistant:
     ):
         user_content: Any = user_prompt
         if image is not None:
-            user_content = [
-                {"type": "text", "text": user_prompt},
-                {
-                    "type": "image_url",
-                    "image_url": {"url": _image_tensor_to_data_url(image)},
-                },
-            ]
+            image_data_url = _image_tensor_to_data_url(image)
+            if _is_anthropic_format(api_format):
+                user_content = [
+                    {"type": "text", "text": user_prompt},
+                    _image_data_url_to_anthropic_source(image_data_url),
+                ]
+            else:
+                user_content = [
+                    {"type": "text", "text": user_prompt},
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": image_data_url},
+                    },
+                ]
 
         result = _call_chat_completion(
+            api_format=api_format,
             api_url=api_url,
             api_key=_resolve_api_key(api_key),
             model=model,
-            messages=_build_messages(system_prompt, user_content, extra_prompt),
+            system_prompt=system_prompt,
+            extra_prompt=extra_prompt,
+            user_content=user_content,
             temperature=temperature,
             max_tokens=max_tokens,
             seed=seed,
@@ -426,6 +587,10 @@ class LLMFetchModelList:
     def INPUT_TYPES(cls):
         return {
             "required": {
+                "api_format": (
+                    ["OpenAI Compatible", "Anthropic Messages"],
+                    {"default": "OpenAI Compatible"},
+                ),
                 "api_url": (
                     "STRING",
                     {
@@ -453,12 +618,26 @@ class LLMFetchModelList:
     CATEGORY = "LLM/Utilities"
     DESCRIPTION = "Fetch the available model IDs from an OpenAI-compatible API."
 
-    def fetch_models(self, api_url: str, api_key: str, timeout: int):
-        url = _normalize_models_url(api_url)
-        headers = {"Content-Type": "application/json"}
+    def fetch_models(
+        self,
+        api_format: str,
+        api_url: str,
+        api_key: str,
+        timeout: int,
+    ):
         resolved_api_key = _resolve_api_key(api_key)
-        if resolved_api_key:
-            headers["Authorization"] = f"Bearer {resolved_api_key}"
+        if _is_anthropic_format(api_format):
+            url = _normalize_anthropic_models_url(api_url)
+            headers = {
+                "Content-Type": "application/json",
+                "x-api-key": resolved_api_key,
+                "anthropic-version": DEFAULT_ANTHROPIC_VERSION,
+            }
+        else:
+            url = _normalize_models_url(api_url)
+            headers = {"Content-Type": "application/json"}
+            if resolved_api_key:
+                headers["Authorization"] = f"Bearer {resolved_api_key}"
 
         try:
             response = requests.get(url, headers=headers, timeout=int(timeout))

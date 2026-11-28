@@ -19,7 +19,7 @@ function getWidgetIndex(node) {
         return apiKeyInputIndex;
     }
 
-    const fallbackIndex = node.type === "LLMFetchModelList" ? 1 : 5;
+    const fallbackIndex = node.type === "LLMFetchModelList" ? 2 : 6;
     return node.widgets_values.length > fallbackIndex ? fallbackIndex : -1;
 }
 
